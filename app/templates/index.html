@@ -58,6 +58,22 @@
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
           font-size: 12px; word-break: break-all; }
   .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .summary { font-size: 13px; margin-top: 14px; color: var(--muted); }
+  .summary b { color: var(--ink); }
+  .scroll { max-height: 420px; overflow: auto; margin-top: 10px;
+            border: 1px solid var(--line); border-radius: 8px; }
+  .scroll table { border-collapse: collapse; width: 100%; }
+  .scroll thead th { position: sticky; top: 0; background: #f9fafb;
+                     text-align: left; padding: 8px 12px; font-weight: 600;
+                     border-bottom: 1px solid var(--line); }
+  .scroll td { padding: 5px 12px; border-bottom: 1px solid var(--line);
+               font-size: 13px; }
+  .scroll td:first-child { width: 90px; color: var(--muted); }
+  .digit { display: inline-block; min-width: 26px; text-align: center;
+           background: #eff6ff; color: #1d4ed8; border-radius: 6px;
+           font-weight: 700; }
+  .rowerr { color: var(--err); }
+  .empty { color: var(--muted); font-size: 13px; margin-top: 10px; }
 </style>
 </head>
 <body>
@@ -105,6 +121,27 @@
       <button id="downloadBtn" class="secondary" disabled>下载权重 (weights.npz)</button>
     </div>
   </div>
+
+  <div class="card">
+    <h2>批量推理</h2>
+    <div>
+      <label for="inferCsv">无标签的像素 CSV（每列均为 0–255 像素，无标签列）</label>
+      <input type="file" id="inferCsv" accept=".csv,text/csv">
+      <div class="hint">像素沿用训练归一化（除以 255）；使用当前已完成训练的模型。
+        同一图片在本批和并发批次中只计算一次，成功结果最多缓存最近 256 个。</div>
+    </div>
+    <div class="row">
+      <button id="inferBtn" disabled>开始推理</button>
+    </div>
+    <div id="inferMsg" class="msg"></div>
+    <div id="inferMeta" class="summary" hidden></div>
+    <div id="inferTableWrap" class="scroll" hidden>
+      <table>
+        <thead><tr><th>行号</th><th>结果</th></tr></thead>
+        <tbody id="inferBody"></tbody>
+      </table>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -117,6 +154,48 @@ function showMsg(text, kind) {
 }
 function clearMsg() { $("formMsg").className = "msg"; }
 
+function showInferMsg(text, kind) {
+  const el = $("inferMsg");
+  el.textContent = text;
+  el.className = "msg show " + kind;
+}
+
+async function refreshInfo() {
+  const r = await fetch("/api/info");
+  return r.json();
+}
+
+function renderInference(body) {
+  $("inferMeta").hidden = false;
+  const meta = $("inferMeta");
+  meta.textContent = "";
+  const strong = document.createElement("b");
+  strong.textContent = body.inference_count;
+  meta.append("本批实际发起推理的图片数：", strong,
+    `（共 ${body.n_rows} 行，去重后 ${body.unique_images} 张；`
+    + `缓存命中 ${body.cache_hits} 张，共享等待 ${body.shared_images} 张）`);
+  const tbody = $("inferBody");
+  tbody.textContent = "";
+  for (const row of body.rows) {
+    const tr = document.createElement("tr");
+    const line = document.createElement("td");
+    line.textContent = row.row;
+    const cell = document.createElement("td");
+    if (row.error !== null && row.error !== undefined) {
+      cell.className = "rowerr";
+      cell.textContent = "错误：" + row.error;
+    } else {
+      const span = document.createElement("span");
+      span.className = "digit";
+      span.textContent = row.prediction;
+      cell.appendChild(span);
+    }
+    tr.append(line, cell);
+    tbody.appendChild(tr);
+  }
+  $("inferTableWrap").hidden = body.rows.length === 0;
+}
+
 async function refresh() {
   const r = await fetch("/api/status");
   const body = await r.json();
@@ -127,6 +206,7 @@ async function refresh() {
     ["stBatches","stEpoch","stBatchInEpoch","stShape",
      "stParams","stHash","stError"].forEach(id => $(id).textContent = "–");
     $("downloadBtn").disabled = true;
+    $("inferBtn").disabled = true;
     return;
   }
   if (s.error) { pill.className = "pill err"; pill.textContent = "出错"; }
@@ -144,6 +224,9 @@ async function refresh() {
   $("stError").textContent = s.error || "–";
   $("downloadBtn").disabled = !s.finished || s.running;
   $("startBtn").disabled = s.running;
+  // Inference needs a *completed* model; keep the button in sync as
+  // training progresses instead of only checking once at page load.
+  $("inferBtn").disabled = !(s.finished && !s.running && !s.error);
 }
 
 $("startBtn").addEventListener("click", async () => {
@@ -186,7 +269,41 @@ $("downloadBtn").addEventListener("click", () => {
   window.location.href = "/api/weights";
 });
 
+$("inferBtn").addEventListener("click", async () => {
+  const fileInput = $("inferCsv");
+  if (!fileInput.files.length) {
+    showInferMsg("请先选择无标签的像素 CSV 文件。", "error"); return;
+  }
+  $("inferMeta").hidden = true;
+  $("inferTableWrap").hidden = true;
+  const fd = new FormData();
+  fd.append("csv", fileInput.files[0]);
+  $("inferBtn").disabled = true;
+  try {
+    const r = await fetch("/api/infer", { method: "POST", body: fd });
+    const body = await r.json();
+    if (body.ok) {
+      $("inferMsg").className = "msg";
+      renderInference(body);
+    } else {
+      showInferMsg(body.error, "error");
+    }
+  } catch (e) {
+    showInferMsg("请求失败：" + e, "error");
+  } finally {
+    // Re-enable only if a completed model is still available.
+    const info = await refreshInfo();
+    $("inferBtn").disabled = !info.model_available;
+    $("inferBtn").title = info.model_available ? ""
+      : "请先完成一次训练";
+  }
+});
+
 refresh();
+refreshInfo().then(info => {
+  $("inferBtn").disabled = !info.model_available;
+  $("inferBtn").title = info.model_available ? "" : "请先完成一次训练";
+});
 setInterval(refresh, 1000);
 </script>
 </body>

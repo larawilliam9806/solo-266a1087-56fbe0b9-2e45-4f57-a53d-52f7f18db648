@@ -163,6 +163,7 @@ def test_index_page_renders(client):
     r = client.get("/")
     assert r.status_code == 200
     assert "训练".encode() in r.data
+    assert "批量推理".encode() in r.data
 
 
 def test_health(client):

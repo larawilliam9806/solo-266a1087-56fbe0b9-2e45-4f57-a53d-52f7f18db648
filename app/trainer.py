@@ -401,6 +401,20 @@ class Trainer:
         }
         return result
 
+    def completed_model(self) -> Optional[tuple[np.ndarray, np.ndarray]]:
+        """Return ``(weights, bias)`` of the finished model, if any.
+
+        Only a *completed* training run exposes a model; a paused or running
+        run has no usable weights for inference. The arrays are fresh copies
+        so callers can snapshot them without racing further checkpoint writes.
+        """
+        state = self.load_checkpoint()
+        if state is None or not state.finished:
+            return None
+        # Last row of the augmented matrix is the bias.
+        return (np.array(state.weights[:-1, :], dtype=np.float64, copy=True),
+                np.array(state.weights[-1, :], dtype=np.float64, copy=True))
+
     def weights_bytes(self) -> Optional[bytes]:
         """Serialize final weights/biases for download."""
         state = self.load_checkpoint()
